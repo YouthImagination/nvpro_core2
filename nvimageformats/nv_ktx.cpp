@@ -693,6 +693,7 @@ struct KTX1TopLevelHeader
   uint32_t numberOfFaces;
   uint32_t numberOfMipmapLevels;
   uint32_t bytesOfKeyValueData;
+  uint32_t textureDimension;
 };
 }  // namespace
 
@@ -711,6 +712,36 @@ ErrorWithText KTXImage::readFromKTX1Stream(std::istream& input, const ReadSettin
 
   KTX1TopLevelHeader header{};
   READ_OR_ERROR(input, header, "Failed to read KTX1 header.");
+  if(header.pixelDepth > 0)
+  {
+    if(header.numberOfArrayElements > 0)
+    {
+      /* No 3D array textures yet. */
+    }
+    header.textureDimension = 3;
+  }
+  else if(header.pixelHeight > 0)
+  {
+    header.textureDimension = 2;
+  }
+  else
+  {
+    header.textureDimension = 1;
+  }
+  switch(header.textureDimension)
+  {
+    case 1:
+      header.pixelHeight = header.pixelDepth = 1;
+      break;
+    case 2:
+      header.pixelHeight = header.pixelHeight;
+      header.pixelDepth  = 1;
+      break;
+    case 3:
+      header.pixelHeight = header.pixelHeight;
+      header.pixelDepth = header.pixelDepth;
+      break;
+  }
   // Determine if the file needs to be swapped from big-endian to little-endian.
   // (We assume the machine is little-endian as we use CUDA.)
   // If this is true, we need to swap every UInt32 in the KTX1 File Structure
