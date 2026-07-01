@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -39,8 +39,8 @@ struct GBufferInitInfo
   std::vector<VkFormat>    colorFormats{};  // Array of formats for each color attachment (as many GBuffers as formats)
   VkFormat                 depthFormat{VK_FORMAT_UNDEFINED};    // Depth buffer (VK_FORMAT_UNDEFINED for no depth)
   VkSampleCountFlagBits    sampleCount{VK_SAMPLE_COUNT_1_BIT};  // MSAA sample count (default: no MSAA)
-  VkSampler                imageSampler{};                      // Linear sampler for displaying the images (ImGui)
-  VkDescriptorPool         descriptorPool{};                    // Pool for the ImGui descriptors
+  VkSampler imageSampler{};  // Sampler (linear) used in each color image's descriptor (for ImGui)
+  VkDescriptorPool descriptorPool{};  // Pool for UI (ImGui) descriptor sets
 };
 
 /*--
@@ -83,6 +83,7 @@ public:
   //--- Getters for the GBuffer resources -------------------------
   VkDescriptorSet              getDescriptorSet(uint32_t i = 0) const;  // Can be use as ImTextureID for ImGui
   VkExtent2D                   getSize() const;
+  float                        getAspectRatio() const;
   VkImage                      getColorImage(uint32_t i = 0) const;
   VkImage                      getDepthImage() const;
   VkImageView                  getColorImageView(uint32_t i = 0) const;
@@ -91,7 +92,10 @@ public:
   VkFormat                     getColorFormat(uint32_t i = 0) const;
   VkFormat                     getDepthFormat() const;
   VkSampleCountFlagBits        getSampleCount() const;
-  float                        getAspectRatio() const;
+
+  // nvvk::Image variants of the getters
+  const nvvk::Image& getColorNvvkImage(uint32_t i = 0) const;
+  const nvvk::Image& getDepthNvvkImage() const;
 
 private:
   /*--
@@ -106,6 +110,8 @@ private:
    * The depth buffer is created with:
    * - Depth/Stencil attachment   : For depth testing
    * - Sampled bit                : For sampling in shaders
+   * - Storage bit (if supported) : For compute shader and raytracing access
+   * - Transfer src/dst bits      : For copying/clearing
    *
    * All images are transitioned to GENERAL layout and cleared to black.
    * ImGui descriptors are created for debug visualization.
@@ -137,7 +143,7 @@ private:
   VkExtent2D m_size{};  // Width and height of the buffers
 
   GBufferInitInfo       m_info{};        // Configuration
-  VkDescriptorSetLayout m_descLayout{};  // Layout for the ImGui descriptors
+  VkDescriptorSetLayout m_descLayout{};  // Layout for the UI descriptors (single VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
 };
 
 

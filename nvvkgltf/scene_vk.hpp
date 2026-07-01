@@ -20,7 +20,9 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <set>
+#include <unordered_set>
 
 #include <glm/glm.hpp>
 #include <nvvk/resource_allocator.hpp>
@@ -29,6 +31,7 @@
 #include "nvvk/sampler_pool.hpp"
 #include "nvvk/staging.hpp"
 #include "gpu_memory_tracker.hpp"
+#include "nvshaders/gltf_scene_io.h.slang"
 
 
 /*-------------------------------------------------------------------------------------------------
@@ -90,11 +93,26 @@ public:
                       bool                   enableRayTracing = true);
 
   void update(VkCommandBuffer cmd, nvvk::StagingUploader& staging, const nvvkgltf::Scene& scn);
-  void updateRenderNodesBuffer(VkCommandBuffer cmd, nvvk::StagingUploader& staging, const nvvkgltf::Scene& scn);
+
+  // Update render node transforms and material/primitive IDs.
+  // @param dirtyIndices  renderNode indices that changed; empty = update all (full refresh)
+  void updateRenderNodesBuffer(nvvk::StagingUploader&         staging,
+                               const nvvkgltf::Scene&         scn,
+                               const std::unordered_set<int>& dirtyIndices = {});
+
   void updateRenderPrimitivesBuffer(VkCommandBuffer cmd, nvvk::StagingUploader& staging, const nvvkgltf::Scene& scn);
-  void updateRenderLightsBuffer(VkCommandBuffer cmd, nvvk::StagingUploader& staging, const nvvkgltf::Scene& scn);
-  void updateMaterialBuffer(VkCommandBuffer cmd, nvvk::StagingUploader& staging, const nvvkgltf::Scene& scn);
-  void updateVertexBuffers(VkCommandBuffer cmd, nvvk::StagingUploader& staging, const nvvkgltf::Scene& scene);
+
+  // Update light positions and properties.
+  // @param dirtyIndices  glTF light indices (model.extensions["KHR_lights_punctual"]) that changed; empty = update all
+  void updateRenderLightsBuffer(nvvk::StagingUploader&         staging,
+                                const nvvkgltf::Scene&         scn,
+                                const std::unordered_set<int>& dirtyIndices = {});
+
+  // Update material properties and texture bindings.
+  // @param dirtyIndices  glTF material indices (model.materials[]) that changed; empty = update all
+  void updateMaterialBuffer(nvvk::StagingUploader& staging, const nvvkgltf::Scene& scn, const std::unordered_set<int>& dirtyIndices = {});
+
+  void         updateVertexBuffers(nvvk::StagingUploader& staging, const nvvkgltf::Scene& scene);
   virtual void destroy();
 
   // Geometry-only recreation (preserves textures) - useful after tangent generation or mesh optimization
@@ -113,25 +131,37 @@ public:
   const GpuMemoryTracker&           getMemoryTracker() const { return m_memoryTracker; }
   GpuMemoryTracker&                 getMemoryTracker() { return m_memoryTracker; }
 
-protected:
-  struct SceneImage  // Image to be loaded and created
+  // An image to be loaded and created.
+  struct SceneImage
   {
+    // GPU image.
     nvvk::Image imageTexture{};
 
-    // Loading information
-    bool                           srgb{false};
-    std::string                    imgName{};
-    VkExtent2D                     size{0, 0};
+    // Loaded information.
+    std::string imgName{};
+    bool        srgb{false};
+    // Custom image loaders must set these:
     VkFormat                       format{VK_FORMAT_UNDEFINED};
-    VkComponentMapping             componentMapping{};  // Component swizzle for image view (e.g. grayscale expansion)
+    VkExtent2D                     size{0, 0};
     std::vector<std::vector<char>> mipData{};
+    // And optionally set the component swizzle for image view (e.g. grayscale expansion):
+    VkComponentMapping componentMapping{};
   };
 
+  // A custom callback for loading images that will be called before
+  // SceneVK's built-in image loaders.
+  // This must fill SceneImage::{size, format, mipData}, optionally fill
+  // `SceneImage::componentMapping`, and return whether the image was
+  // successfully loaded. The rest can be left unchanged.
+  // For an example, see `webPLoadCallback()` in vk_gltf_renderer.
+  using ImageLoadCallback = std::function<bool(SceneImage& outImage, const void* data, size_t byteLength)>;
+  void setImageLoadCallback(ImageLoadCallback callback) { m_imageLoadCallback = callback; }
+
+protected:
   VkBufferUsageFlags2 getBufferUsageFlags() const;
   virtual void createVertexBuffers(VkCommandBuffer cmd, nvvk::StagingUploader& staging, const nvvkgltf::Scene& scn);
   template <typename T>
-  bool         updateAttributeBuffer(VkCommandBuffer            cmd,
-                                     const std::string&         attributeName,
+  bool         updateAttributeBuffer(const std::string&         attributeName,
                                      const tinygltf::Model&     model,
                                      const tinygltf::Primitive& primitive,
                                      nvvk::ResourceAllocator*   alloc,
@@ -144,7 +174,11 @@ protected:
 
   void findSrgbImages(const tinygltf::Model& model);
 
-  virtual void loadImage(const std::filesystem::path& basedir, const tinygltf::Image& gltfImage, int imageID);
+  // Rebuild scene descriptor buffer (used when buffer addresses change)
+  void updateSceneDescBuffer(nvvk::StagingUploader& staging, const nvvkgltf::Scene& scn);
+
+  virtual void loadImage(const std::filesystem::path& basedir, const tinygltf::Model& model, uint64_t imageID);
+  virtual void loadImageFromMemory(uint64_t imageID, const void* data, size_t byteLength);
   virtual bool createImage(const VkCommandBuffer& cmd, nvvk::StagingUploader& staging, SceneImage& image);
 
   //--
@@ -165,7 +199,15 @@ protected:
   std::vector<SceneImage>    m_images;
   std::vector<nvvk::Image>   m_textures;  // Vector of all textures of the scene
 
-  std::set<int> m_sRgbImages;  // All images that are in sRGB (typically, only the one used by baseColorTexture)
+  // All images the glTF specification implies should be forced to use the sRGB
+  // transfer function. This is used to fix cases where an image is loaded as
+  // e.g. VK_FORMAT_R8G8B8A8_UNORM, but should be read as VK_FORMAT_R8G8B8A8_SRGB.
+  std::set<int>     m_sRgbImages;
+  ImageLoadCallback m_imageLoadCallback = {};
+
+  // Cached material data for updates.
+  std::vector<shaderio::GltfShadeMaterial> m_cachedShadeMaterials;
+  std::vector<shaderio::GltfTextureInfo>   m_cachedTextureInfos;
 
   bool m_generateMipmaps   = {};
   bool m_rayTracingEnabled = {};

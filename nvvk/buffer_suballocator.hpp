@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+* Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
 *
 * Licensed under the Apache License, Version 2.0 (the "License");
 * you may not use this file except in compliance with the License.
@@ -13,7 +13,7 @@
 * See the License for the specific language governing permissions and
 * limitations under the License.
 *
-* SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+* SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
 * SPDX-License-Identifier: Apache-2.0
 */
 
@@ -23,40 +23,10 @@
 #include <string>
 #include <memory>
 
-#include <offsetallocator/offsetAllocator.hpp>
-#include <vulkan/vulkan_core.h>
-
+#include "buffer_suballocation.hpp"
 #include "resource_allocator.hpp"
 
 namespace nvvk {
-
-class BufferSubAllocation
-{
-public:
-  BufferSubAllocation() = default;
-
-  operator bool() const { return allocation.offset != OffsetAllocator::Allocation::NO_SPACE; }
-
-private:
-  friend class BufferSubAllocator;
-
-  // the allocation.offset is in units of BufferSubAllocator's minAlignment
-  OffsetAllocator::Allocation allocation;
-
-  // original requested allocation size
-  // the OffsetAllocator's size may be bigger given its internal free space search
-  uint32_t size{};
-
-  // original requested alignment
-  // This alignment may need to be applied when converting the allocation.offset back
-  // to actual byte offset
-  uint16_t alignmentMinusOne{};
-
-  uint16_t block{};
-#ifndef NDEBUG
-  class BufferSubAllocator* allocator{};
-#endif
-};
 
 // Allocates blocks of buffers that one can
 // sub allocate from.
@@ -66,8 +36,8 @@ class BufferSubAllocator
 {
 public:
   static constexpr uint32_t     MIN_ALIGNMENT      = 4;
-  static constexpr uint32_t     MAX_ALIGNMENT      = 1 << (sizeof(BufferSubAllocation::alignmentMinusOne) * 8);
-  static constexpr uint32_t     MAX_TOTAL_BLOCKS   = 1 << (sizeof(BufferSubAllocation::block) * 8);
+  static constexpr uint32_t     MAX_ALIGNMENT      = 1 << (sizeof(BufferSubAllocation::m_alignmentMinusOne) * 8);
+  static constexpr uint32_t     MAX_TOTAL_BLOCKS   = 1 << (sizeof(BufferSubAllocation::m_block) * 8);
   static constexpr VkDeviceSize DEFAULT_BLOCK_SIZE = VkDeviceSize(128) * 1024 * 1024;
   static constexpr uint32_t     DEFAULT_ALIGNMENT  = 16;
 
@@ -106,8 +76,17 @@ public:
     // 0 will default to blockSize * MAX_TOTAL_BLOCKS
     VkDeviceSize maxAllocatedSize = 0;
 
-    // to avoid freeing and allocating blocks in succession
-    bool keepLastBlock = true;
+    // Set this to avoid freeing and allocating blocks in succession.
+    // If greater than 0, one block is pre-allocated at init time.
+    // When an empty block would otherwise be destroyed, it is kept as long as
+    // the total active block count does not exceed this value.
+    // Allocations that are greater than the blockSize will get their own allocation
+    // that isn't counted against this limit.
+    uint32_t keepBlockCount = 1;
+    // allows thread-safe access to `subRange` and `getBlockBuffer`
+    // warning requires reasonable low non-zero `maxAllocatedSize`
+    // as we allocate internal arrays for worst-case
+    bool threadSafeBlockAccess = false;
   };
 
   VkResult     init(const InitInfo& createInfo);
@@ -122,6 +101,8 @@ public:
     VkDeviceSize reservedSize{};
     // what is available within internal usage
     VkDeviceSize freeSize{};
+    // sum of allocations
+    VkDeviceSize allocatedSize{};
   };
 
   // current report on memory consumption
@@ -141,6 +122,12 @@ public:
   // Passing an invalid suballocation (bool(subAllocation) == false) is valid
   // and will just return a zeroed output
   BufferRange subRange(const BufferSubAllocation& subAllocation) const;
+
+  // get full block buffer
+  const nvvk::Buffer& getBlockBuffer(const uint16_t blockIndex) const;
+
+  // get offset unit byte size, as used within `BufferSubAllocation`
+  uint32_t getOffsetUnitSize() const { return m_info.minAlignment; }
 
 protected:
   static constexpr uint32_t INVALID_BLOCK_INDEX = ~0u;

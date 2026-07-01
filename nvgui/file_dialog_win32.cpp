@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * SPDX-FileCopyrightText: Copyright (c) 2022-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -42,10 +42,11 @@ enum class DialogMode
 };
 
 static std::filesystem::path unifiedDialog(struct GLFWwindow*           glfwin,
-                                           std::wstring                 title,
-                                           std::wstring                 exts,
+                                           const std::wstring&          title,
+                                           const std::wstring&          exts,
                                            DialogMode                   mode,
-                                           const std::filesystem::path& initialDir = {})
+                                           const std::filesystem::path& initialDir      = {},
+                                           const std::filesystem::path& initialFilename = {})
 {
   if(!glfwin)
   {
@@ -98,8 +99,8 @@ static std::filesystem::path unifiedDialog(struct GLFWwindow*           glfwin,
           sep               = exts.find(L'|', start);
           std::wstring spec = (sep == std::wstring::npos) ? exts.substr(start) : exts.substr(start, sep - start);
           start             = (sep == std::wstring::npos) ? exts.size() : sep + 1;
-          filterNames.push_back(name);
-          filterSpecs.push_back(spec);
+          filterNames.push_back(std::move(name));
+          filterSpecs.push_back(std::move(spec));
         }
         for(size_t i = 0; i < filterNames.size(); ++i)
         {
@@ -109,15 +110,28 @@ static std::filesystem::path unifiedDialog(struct GLFWwindow*           glfwin,
           pfd->SetFileTypes((UINT)filters.size(), filters.data());
       }
 
-      // Set initial directory if provided
-      if(!initialDir.empty() && std::filesystem::exists(initialDir))
+      // Set initial directory if provided;
+      // if `initialDir` isn't specified, we get it from `defaultFilename`.
+      std::filesystem::path trueInitialDir = initialDir;
+      if(trueInitialDir.empty())
+      {
+        trueInitialDir = initialFilename.parent_path();
+      }
+
+      if(!trueInitialDir.empty() && std::filesystem::exists(trueInitialDir))
       {
         Microsoft::WRL::ComPtr<IShellItem> pFolder;
-        hr = SHCreateItemFromParsingName(initialDir.c_str(), nullptr, IID_PPV_ARGS(&pFolder));
+        hr = SHCreateItemFromParsingName(trueInitialDir.c_str(), nullptr, IID_PPV_ARGS(&pFolder));
         if(SUCCEEDED(hr))
         {
           pfd->SetFolder(pFolder.Get());
         }
+      }
+
+      // Set initial filename if provided.
+      if(!initialFilename.empty())
+      {
+        pfd->SetFileName(initialFilename.filename().c_str());
       }
 
       // Show the dialog
@@ -164,9 +178,13 @@ std::filesystem::path nvgui::windowOpenFileDialog(struct GLFWwindow* glfwin, con
   return result;
 }
 
-std::filesystem::path nvgui::windowSaveFileDialog(struct GLFWwindow* glfwin, const char* title, const char* exts)
+std::filesystem::path nvgui::windowSaveFileDialog(struct GLFWwindow*           glfwin,
+                                                  const char*                  title,
+                                                  const char*                  exts,
+                                                  const std::filesystem::path& initialFilename)
 {
-  return unifiedDialog(glfwin, nvutils::pathFromUtf8(title).native(), nvutils::pathFromUtf8(exts).native(), DialogMode::SaveFile);
+  return unifiedDialog(glfwin, nvutils::pathFromUtf8(title).native(), nvutils::pathFromUtf8(exts).native(),
+                       DialogMode::SaveFile, {}, initialFilename);
 }
 
 std::filesystem::path nvgui::windowOpenFolderDialog(struct GLFWwindow* glfwin, const char* title)

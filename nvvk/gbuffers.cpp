@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -63,8 +63,7 @@ void nvvk::GBuffer::deinit()
   m_res        = {};
   m_size       = {};
   m_descLayout = {};
-
-  m_info = {};
+  m_info       = {};
 }
 
 VkResult nvvk::GBuffer::update(VkCommandBuffer cmd, VkExtent2D newSize)
@@ -129,6 +128,16 @@ VkSampleCountFlagBits nvvk::GBuffer::getSampleCount() const
   return m_info.sampleCount;
 }
 
+const nvvk::Image& nvvk::GBuffer::getColorNvvkImage(uint32_t i /*= 0*/) const
+{
+  return m_res.gBufferColor[i];
+}
+
+const nvvk::Image& nvvk::GBuffer::getDepthNvvkImage() const
+{
+  return m_res.gBufferDepth;
+}
+
 float nvvk::GBuffer::getAspectRatio() const
 {
   if(m_size.height == 0)
@@ -150,8 +159,18 @@ VkResult nvvk::GBuffer::initResources(VkCommandBuffer cmd)
   for(uint32_t c = 0; c < numColor; c++)
   {
     // Color image and view
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT
-                                    | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+                              | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    {
+      // Some formats don't support usage as storage texture, in particular sRGB formats.
+      // But instead of hardcoding that here, query the format features.
+      VkFormatProperties props;
+      vkGetPhysicalDeviceFormatProperties(m_info.allocator->getPhysicalDevice(), m_info.colorFormats[c], &props);
+      if(props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+      {
+        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+      }
+    }
     const VkImageCreateInfo info = {
         .sType       = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType   = VK_IMAGE_TYPE_2D,
@@ -185,6 +204,16 @@ VkResult nvvk::GBuffer::initResources(VkCommandBuffer cmd)
   if(m_info.depthFormat != VK_FORMAT_UNDEFINED)
   {
     // Depth buffer
+    VkImageUsageFlags depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+                                   | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    {
+      VkFormatProperties props;
+      vkGetPhysicalDeviceFormatProperties(m_info.allocator->getPhysicalDevice(), m_info.depthFormat, &props);
+      if(props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+      {
+        depthUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+      }
+    }
     const VkImageCreateInfo createInfo = {
         .sType       = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType   = VK_IMAGE_TYPE_2D,
@@ -193,8 +222,7 @@ VkResult nvvk::GBuffer::initResources(VkCommandBuffer cmd)
         .mipLevels   = 1,
         .arrayLayers = 1,
         .samples     = m_info.sampleCount,
-        .usage       = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
-                 | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .usage       = depthUsage,
     };
     const VkImageViewCreateInfo viewInfo = {
         .sType            = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -216,10 +244,11 @@ VkResult nvvk::GBuffer::initResources(VkCommandBuffer cmd)
                                                   .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                                                   .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL});
     }
-    const VkDependencyInfo depInfo{.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                                   .imageMemoryBarrierCount = numColor,
-                                   .pImageMemoryBarriers    = barriers.data()};
+    VkDependencyInfo depInfo{.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                             .imageMemoryBarrierCount = numColor,
+                             .pImageMemoryBarriers    = barriers.data()};
     vkCmdPipelineBarrier2(cmd, &depInfo);
+
 
     for(uint32_t c = 0; c < numColor; c++)
     {
@@ -235,43 +264,67 @@ VkResult nvvk::GBuffer::initResources(VkCommandBuffer cmd)
           {.image = m_res.gBufferColor[c].image, .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = layout});
       m_res.gBufferColor[c].descriptor.imageLayout = layout;
     }
+
+    if(m_info.depthFormat != VK_FORMAT_UNDEFINED)
+    {
+      // Depth buffer
+      barriers.push_back(nvvk::makeImageMemoryBarrier({
+          .image            = m_res.gBufferDepth.image,
+          .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+          .newLayout        = layout,
+          .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .levelCount = 1, .layerCount = 1},
+      }));
+
+      depInfo.imageMemoryBarrierCount++;
+      depInfo.pImageMemoryBarriers = barriers.data();
+    }
+
     vkCmdPipelineBarrier2(cmd, &depInfo);
   }
 
-  // Descriptor Set for ImGUI
+  // Descriptor sets intended to be consumed by an external UI library (e.g. Dear ImGui)
+  // as opaque texture IDs. The layout is a single VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE binding
+  // at slot 0, fragment-stage visible. This matches the layout used by the ImGui Vulkan
+  // backend since its 2026-04-22 redesign (separate ImageView + Sampler). Keeping this
+  // local avoids a dependency from nvvk on any UI library.
   if(m_info.descriptorPool)
   {
     m_res.uiDescriptorSets.resize(numColor);
 
-    // Create descriptor set layout (used by ImGui)
-    const VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
-    const VkDescriptorSetLayoutCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding};
-    NVVK_FAIL_RETURN(vkCreateDescriptorSetLayout(device, &info, nullptr, &m_descLayout));
+    const VkDescriptorSetLayoutBinding binding = {
+        .binding         = 0,
+        .descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        .descriptorCount = 1,
+        .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
+    };
+    const VkDescriptorSetLayoutCreateInfo layoutCreateInfo = {
+        .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1,
+        .pBindings    = &binding,
+    };
+    NVVK_FAIL_RETURN(vkCreateDescriptorSetLayout(device, &layoutCreateInfo, nullptr, &m_descLayout));
 
     // Same layout for all color attachments
     std::vector<VkDescriptorSetLayout> layouts(numColor, m_descLayout);
 
-    // Allocate descriptor sets
-    std::vector<VkDescriptorImageInfo> descImages(numColor);
-    std::vector<VkWriteDescriptorSet>  writeDesc(numColor);
-    const VkDescriptorSetAllocateInfo  allocInfos = {
-         .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-         .descriptorPool     = m_info.descriptorPool,
-         .descriptorSetCount = numColor,
-         .pSetLayouts        = layouts.data(),
+    const VkDescriptorSetAllocateInfo allocInfos = {
+        .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool     = m_info.descriptorPool,
+        .descriptorSetCount = numColor,
+        .pSetLayouts        = layouts.data(),
     };
     NVVK_FAIL_RETURN(vkAllocateDescriptorSets(device, &allocInfos, m_res.uiDescriptorSets.data()));
 
-    // Update the descriptor sets
+    std::vector<VkDescriptorImageInfo> descImages(numColor);
+    std::vector<VkWriteDescriptorSet>  writeDesc(numColor);
     for(uint32_t d = 0; d < numColor; ++d)
     {
-      descImages[d] = {m_info.imageSampler, m_res.uiImageViews[d], layout};
+      descImages[d] = {.imageView = m_res.uiImageViews[d], .imageLayout = layout};
       writeDesc[d]  = {
            .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
            .dstSet          = m_res.uiDescriptorSets[d],
            .descriptorCount = 1,
-           .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+           .descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
            .pImageInfo      = &descImages[d],
       };
     }
@@ -297,20 +350,23 @@ void nvvk::GBuffer::deinitResources()
     m_descLayout = VK_NULL_HANDLE;
   }
 
-  for(nvvk::Image bc : m_res.gBufferColor)
+  for(nvvk::Image& bc : m_res.gBufferColor)
   {
     m_info.allocator->destroyImage(bc);
   }
+  m_res.gBufferColor.clear();
 
   if(m_res.gBufferDepth.image != VK_NULL_HANDLE)
   {
     m_info.allocator->destroyImage(m_res.gBufferDepth);
+    m_res.gBufferDepth = {};
   }
 
   for(const VkImageView& view : m_res.uiImageViews)
   {
     vkDestroyImageView(device, view, nullptr);
   }
+  m_res.uiImageViews.clear();
 }
 
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * SPDX-FileCopyrightText: Copyright (c) 2024-2025 NVIDIA CORPORATION
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -22,12 +22,12 @@
 #include <optional>
 #include <vector>
 
-#include <vulkan/vulkan.h>
+#include <vulkan/vulkan_core.h>
 
 #include "resources.hpp"
 
-static_assert(VK_HEADER_VERSION >= 304,
-              "nvvk/context.hpp requires at least Vulkan SDK 1.4.304. "
+static_assert(VK_HEADER_VERSION >= 341,
+              "nvvk/context.hpp requires at least Vulkan SDK 1.4.341. "
               "Please install a newer Vulkan SDK or make sure CMake's finding "
               "the correct Vulkan SDK.");
 
@@ -99,7 +99,7 @@ public:
   ~Context() { assert(m_instance == VK_NULL_HANDLE); }  // Forgot to call deinit ?
 
   // All-in-one instance and device creation.
-  // Returns `true` on success.
+  // Returns VK_SUCCESS on success.
   [[nodiscard]] VkResult init(const ContextInitInfo& contextInitInfo);
   void                   deinit();
 

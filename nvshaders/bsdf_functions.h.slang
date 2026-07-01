@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * SPDX-FileCopyrightText: Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -109,12 +109,137 @@ and a V-cavity shadowing-masking function).
 
 
 /*-------------------------------------------------------------------------------------------------
-# Function `absorptionCoefficient`
-> Returns the absorption coefficient of the material.
+# Function `volumeExtinctionCoefficient`
+> Returns the volumetric extinction coefficient `sigma_t = -log(c) / d` of the material, per
+> KHR_materials_volume / KHR_materials_volume_scatter.
+
+Per spec: when only `KHR_materials_volume` is active, scattering is assumed to be zero
+(`sigma_s = 0`), so `sigma_t = sigma_a`. When `KHR_materials_volume_scatter` is also active, the
+same formula `-log(c)/d` continues to give the **total** extinction (`sigma_t = sigma_a +
+sigma_s`); the scattering portion is recovered as `sigma_s = sigma_t * rho_ss`. Beer's-law
+transmittance over a path of length x is therefore `T(x) = exp(-sigma_t * x)` regardless of
+whether scattering is enabled.
+
+Caller intent: use this for the extinction in Beer's law, delta tracking, and any per-channel
+attenuation. Do NOT add `pbrMat.scatterCoefficient` on top -- it is already included in this
+result.
+-------------------------------------------------------------------------------------------------*/
+float3 volumeExtinctionCoefficient(PbrMaterial mat)
+{
+  return -log(max(mat.attenuationColor, float3(0.001))) / max(mat.attenuationDistance, 0.001);
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `absorptionCoefficient` (deprecated alias)
+> DEPRECATED: kept for backward compatibility. The function name is misleading -- it actually
+> returns the **extinction** coefficient `sigma_t`, not the absorption coefficient `sigma_a`.
+> They coincide only when scattering is disabled (KHR_materials_volume without
+> KHR_materials_volume_scatter). New code should call `volumeExtinctionCoefficient` instead.
 -------------------------------------------------------------------------------------------------*/
 float3 absorptionCoefficient(PbrMaterial mat)
 {
-  return -log(max(mat.attenuationColor, float3(0.001))) / max(mat.attenuationDistance, 0.001);
+  return volumeExtinctionCoefficient(mat);
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `applyIorToRoughness`
+> Scales transmission roughness by IOR, per KHR_materials_transmission.
+
+Maps the incoming roughness so that ior=1.0 produces no microfacet refraction and ior=1.5
+produces the default amount. Matches the Khronos reference renderer's `functions.glsl`.
+-------------------------------------------------------------------------------------------------*/
+float applyIorToRoughness(float roughness, float ior)
+{
+  return roughness * clamp(ior * 2.0F - 2.0F, 0.0F, 1.0F);
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `applyVolumeAttenuation`
+> Beer's law over a transmissive segment, per KHR_materials_volume.
+
+`attenuationDistance == 0.0` means infinite attenuation distance (no absorption). Otherwise the
+returned radiance is `attenuationColor ^ (distance/attenuationDistance) * radiance`.
+-------------------------------------------------------------------------------------------------*/
+float3 applyVolumeAttenuation(float3 radiance, float distance, float3 attenuationColor, float attenuationDistance)
+{
+  if(attenuationDistance == 0.0F)
+    return radiance;
+  float3 transmittance = pow(attenuationColor, float3(distance / attenuationDistance));
+  return transmittance * radiance;
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `henyeyGreenstein`
+> Henyey-Greenstein phase function for volumetric scattering.
+
+Parameters:
+- cosTheta: cosine of the angle between incident and scattered directions
+- g: anisotropy parameter in (-1, 1). g > 0 = forward scatter, g < 0 = back scatter, g = 0 = isotropic
+Returns the phase function value (probability density).
+Ref: https://www.pbr-book.org/4ed/Volume_Scattering/Phase_Functions#TheHenyeyndashGreensteinPhaseFunction
+-------------------------------------------------------------------------------------------------*/
+float henyeyGreenstein(float cosTheta, float g)
+{
+  float g2    = g * g;
+  float denom = 1.0 + g2 - 2.0 * g * cosTheta;
+  return M_1_PI * 0.25 * (1.0 - g2) / (denom * sqrt(denom));
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `sampleHenyeyGreenstein`
+> Samples a direction from the Henyey-Greenstein phase function distribution.
+
+Parameters:
+- xi: two random numbers in [0,1]
+- g: anisotropy parameter in (-1, 1)
+- wi: normalized incident direction (the direction light/ray is traveling)
+
+Returns the sampled scattered direction.
+For forward scattering (g > 0), result tends to align with wi (continue forward).
+For back scattering (g < 0), result tends to point opposite to wi (bounce back).
+Ref: https://www.pbr-book.org/4ed/Volume_Scattering/Phase_Functions#TheHenyeyndashGreensteinPhaseFunction
+-------------------------------------------------------------------------------------------------*/
+float3 sampleHenyeyGreenstein(float2 xi, float g, float3 wi)
+{
+  float cosTheta;
+  if(abs(g) < 0.001)
+  {
+    // Isotropic scattering
+    cosTheta = 1.0 - 2.0 * xi.x;
+  }
+  else
+  {
+    float t  = (1.0 - g * g) / (1.0 - g + 2.0 * g * xi.x);
+    cosTheta = (1.0 + g * g - t * t) / (2.0 * g);
+  }
+
+  float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+  float phi      = 2.0 * M_PI * xi.y;
+
+  // Build orthonormal basis around wi (the direction light is traveling)
+  // For forward scattering (g > 0), result will be close to wi
+  float3 u, v;
+  orthonormalBasis(wi, u, v);
+
+  // Convert spherical to Cartesian in the local frame
+  return sinTheta * cos(phi) * u + sinTheta * sin(phi) * v + cosTheta * wi;
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `henyeyGreensteinPdf`
+> Returns the PDF for sampling a direction using the Henyey-Greenstein phase function.
+
+This is the same as henyeyGreenstein() since sampleHenyeyGreenstein() does perfect sampling and 
+henyeyGreenstein() is already normalized.
+-------------------------------------------------------------------------------------------------*/
+float henyeyGreensteinPdf(float cosTheta, float g)
+{
+  float pdf = henyeyGreenstein(cosTheta, g);
+  // Near |g| = 1, HG approaches a delta distribution;
+  // catch numerical edge cases (0, NaN, inf) to avoid division by zero or NaN.
+  if(pdf == 0.0f || isnan(pdf) || isinf(pdf))
+    pdf = DIRAC;
+  return pdf;
 }
 
 /*-------------------------------------------------------------------------------------------------
@@ -271,7 +396,7 @@ void brdf_diffuse_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial 
   // Note that the state normals have been flipped to the ray side by the caller.
   // Include edge-on (== 0.0f) as "no light" case.
   const float nk2 = dot(data.k2, mat.N);
-  if(nk2 <= 0.0f) // if (backside)
+  if(nk2 <= 0.0f)  // if (backside)
   {
     return;  // absorb
   }
@@ -303,6 +428,10 @@ void brdf_diffuse_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial 
   brdf_diffuse_sample(data, mat, mat.baseColor);
 }
 
+// Evaluates the diffuse-transmission lobe (Lambertian BTDF).
+// Per KHR_materials_diffuse_transmission, the BTDF color is `tint` (the caller passes
+// `mat.diffuseTransmissionColor`). Independent of the surface's `baseColor` -- baseColor
+// only affects the diffuse REFLECTION lobe. Symmetric with `brdf_diffuse_eval`.
 void brdf_diffuse_transmission_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat, float3 tint)
 {
   // If the incoming light direction is on the same side as the surface normal,
@@ -316,9 +445,13 @@ void brdf_diffuse_transmission_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data,
   data.pdf = max(0.0f, -nk2 * M_1_PI);
 
   // For a white Lambert material, the bxdf components match the evaluation pdf. (See MDL_renderer.)
-  data.bsdf_diffuse = tint * data.pdf * mat.diffuseTransmissionColor;
+  data.bsdf_diffuse = tint * data.pdf;
 }
 
+// Samples the diffuse-transmission lobe.
+// Per KHR_materials_diffuse_transmission, the BTDF color is `tint` (the caller passes
+// `mat.diffuseTransmissionColor`). Independent of the surface's `baseColor`. Symmetric with
+// `brdf_diffuse_sample`.
 void brdf_diffuse_transmission_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat, float3 tint)
 {
   // Sample a direction on the opposite hemisphere (relative to -mat.N).
@@ -329,9 +462,9 @@ void brdf_diffuse_transmission_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data,
   // Compute the PDF for this direction.
   data.pdf = dot(data.k2, -mat.N) * M_1_PI;
 
-  // Ensure energy conservation by considering the diffuse transmission tint.
-  data.bsdf_over_pdf = tint * mat.diffuseTransmissionColor;
-  data.event_type = BSDF_EVENT_DIFFUSE_TRANSMISSION;
+  // Lambertian BTDF / cosine-PDF; cancels to just `tint` (= diffuseTransmissionColor).
+  data.bsdf_over_pdf = tint;
+  data.event_type    = BSDF_EVENT_DIFFUSE_TRANSMISSION;
 }
 
 
@@ -571,7 +704,7 @@ float3 wavelengthToRGB(float x)
 // Evaluates the transmission lobe.
 void btdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat, float3 tint)
 {
-  bool isThinWalled = (mat.isThinWalled);
+  bool isThinWalled = (mat.thickness == 0.0F);
 
   float2 ior = float2(mat.ior1, mat.ior2);
   if(mat.dispersion > 0.0f)
@@ -583,13 +716,13 @@ void btdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMateria
   }
 
   const float nk1 = abs(dot(data.k1, mat.N));
-  float nk2       = dot(data.k2, mat.N);
+  float       nk2 = dot(data.k2, mat.N);
 
   // BRDF or BTDF eval?
   // If the incoming light direction is on the backface.
   // Do NOT include edge-on (== 0.0f) as backside here to take the reflection path.
   const bool backside = (nk2 < 0.0f);
-  nk2 = abs(nk2);
+  nk2                 = abs(nk2);
 
   const float3 h = compute_half_vector(data.k1, data.k2, mat.N, ior, nk2, backside, isThinWalled);
 
@@ -663,7 +796,7 @@ void btdf_ggx_smith_eval(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMateria
 // Samples the transmission lobe.
 void btdf_ggx_smith_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat, float3 tint)
 {
-  bool isThinWalled = (mat.isThinWalled);
+  bool isThinWalled = (mat.thickness == 0.0F);
 
   // When the sampling returns eventType = BSDF_EVENT_ABSORB, the path ends inside the ray generation program.
   // Make sure the returned values are valid numbers when manipulating the PRD.
@@ -890,19 +1023,10 @@ void brdf_sheen_sample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial ma
 
 
 /*-------------------------------------------------------------------------------------------------
-# Function `bsdfEvaluate`
-> Evaluates the full BSDF model for the given material and set of directions.
-
-You must provide `BsdfEvaluateData`'s `k1`, `k2`, and `xi` parameters.
-(Evaluation is stochastic because this code randomly samples lobes depending on
-`xi`; this is valid to do in a Monte Carlo path tracer.)
-
-The diffuse lobe evaluation and the sum of the specular lobe evaluations
-(including the cosine term from the rendering equation) will be returned in
-`data.bsdf_diffuse` and `data.bsdf_glossy`. Additionally, the probability that
-the sampling code will return this direction will be returned in `data.pdf`.
+# Function `bsdfEvaluateCore`
+> Single-path BSDF evaluation (forward or retro view direction in `data.k1`).
 -------------------------------------------------------------------------------------------------*/
-void bsdfEvaluate(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
+void bsdfEvaluateCore(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
 {
   float3 tint       = mat.baseColor;
   float  VdotN      = dot(data.k1, mat.N);
@@ -917,7 +1041,10 @@ void bsdfEvaluate(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
   }
   else if(lobe == LOBE_DIFFUSE_TRANSMISSION)
   {
-    brdf_diffuse_transmission_eval(data, mat, tint);
+    // Per KHR_materials_diffuse_transmission, the BTDF color is `diffuseTransmissionColor`,
+    // independent of `baseColor`. Pass it directly (bypassing the iridescence-modified `tint`,
+    // which only applies to the dielectric base / specular layers).
+    brdf_diffuse_transmission_eval(data, mat, mat.diffuseTransmissionColor);
   }
   else if(lobe == LOBE_SPECULAR_REFLECTION)
   {
@@ -949,24 +1076,56 @@ void bsdfEvaluate(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
 }
 
 /*-------------------------------------------------------------------------------------------------
-# Function `bsdfSample`
-
-> Samples the full BSDF model for the given material and input direction.
-
-You must provide `BsdfSampleData`'s `k1` and `xi` parameters. This function
-will set the other parameters of `BsdfSampleData`.
-
-There are two things you should check after calling this function:
-* Is `data.event_type` equal to `BSDF_EVENT_ABSORB`? If so, the sampler sampled
-  an output direction that would be absorbed by the material (e.g. it chose a
-  reflective lobe but sampled a vector below the surface).
-  The light path ends here.
-* Is `data.pdf` equal to `DIRAC`? If so, this sampled a perfectly specular lobe.
-  If you're using Multiple Importance Sampling weights, you should compute them
-  as if `data.pdf` was infinity.
-  
+# Function `bsdfEvaluateRetroreflectionBlend`
+> Blends a Minimal Retroreflective Microfacet Model evaluation into an already evaluated forward BSDF.
 -------------------------------------------------------------------------------------------------*/
-void bsdfSample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat)
+void bsdfEvaluateRetroreflectionBlend(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat, float blend)
+{
+  // Portsmouth et al. 2026's Minimal Retroreflective Microfacet Model
+  // (https://jcgt.org/published/0015/01/04/) wraps an existing microfacet BSDF
+  // by replacing the view direction V with reflect(-V, N).
+  BsdfEvaluateData dRetro;
+  dRetro.k1 = reflect(-data.k1, mat.N);
+  dRetro.k2 = data.k2;
+  dRetro.xi = data.xi;
+  bsdfEvaluateCore(dRetro, mat);
+
+  data.bsdf_diffuse = lerp(data.bsdf_diffuse, dRetro.bsdf_diffuse, blend);
+  data.bsdf_glossy  = lerp(data.bsdf_glossy, dRetro.bsdf_glossy, blend);
+  data.pdf          = lerp(data.pdf, dRetro.pdf, blend);
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `bsdfEvaluate`
+> Evaluates the full BSDF model for the given material and set of directions.
+
+You must provide `BsdfEvaluateData`'s `k1`, `k2`, and `xi` parameters.
+(Evaluation is stochastic because this code randomly samples lobes depending on
+`xi`; this is valid to do in a Monte Carlo path tracer.)
+
+The diffuse lobe evaluation and the sum of the specular lobe evaluations
+(including the cosine term from the rendering equation) will be returned in
+`data.bsdf_diffuse` and `data.bsdf_glossy`. Additionally, the probability that
+the sampling code will return this direction will be returned in `data.pdf`.
+-------------------------------------------------------------------------------------------------*/
+void bsdfEvaluate(NVSHADERS_INOUT_TYPE(BsdfEvaluateData) data, PbrMaterial mat)
+{
+  // Evaluate forward directly into the output; no dForward copy.
+  bsdfEvaluateCore(data, mat);
+
+  const float blend = mat.retroreflection;
+  if(blend > 0.0f)
+  {
+    bsdfEvaluateRetroreflectionBlend(data, mat, blend);
+  }
+}
+
+
+/*-------------------------------------------------------------------------------------------------
+# Function `bsdfSampleCore`
+> Single-path BSDF sample (forward or retro view direction in `data.k1`).
+-------------------------------------------------------------------------------------------------*/
+void bsdfSampleCore(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat)
 {
   float3 tint        = mat.baseColor;
   float  VdotN       = dot(data.k1, mat.N);
@@ -981,7 +1140,9 @@ void bsdfSample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat)
   }
   else if(lobe == LOBE_DIFFUSE_TRANSMISSION)
   {
-    brdf_diffuse_transmission_sample(data, mat, tint);
+    // Per KHR_materials_diffuse_transmission, the BTDF color is `diffuseTransmissionColor`,
+    // independent of `baseColor`. Pass it directly; see brdf_diffuse_transmission_eval dispatch.
+    brdf_diffuse_transmission_sample(data, mat, mat.diffuseTransmissionColor);
   }
   else if(lobe == LOBE_SPECULAR_REFLECTION)
   {
@@ -1021,6 +1182,68 @@ void bsdfSample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat)
     // Treat as a perfectly specular bounce; change GLOSSY to IMPULSE
     data.event_type = (data.event_type & (~BSDF_EVENT_GLOSSY)) | BSDF_EVENT_IMPULSE;
     data.pdf        = DIRAC;
+  }
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `bsdfSampleRetroreflectionPath`
+> Selects the forward or retroreflective MRM sampling path and returns its selection probability.
+> Requires `blend > 0`.
+-------------------------------------------------------------------------------------------------*/
+float bsdfSampleRetroreflectionPath(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat, float blend)
+{
+  // Use xi.z for path selection, then decorrelate it before bsdfSampleCore uses it
+  // for lobe selection and dispersion wavelength sampling.
+  bool useRetro = data.xi.z < blend;
+  data.xi.z     = rerandomize(data.xi.z);
+
+  if(useRetro)
+  {
+    data.k1 = reflect(-data.k1, mat.N);
+  }
+
+  return useRetro ? blend : (1.0f - blend);
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `bsdfSample`
+
+> Samples the full BSDF model for the given material and input direction.
+
+You must provide `BsdfSampleData`'s `k1` and `xi` parameters. This function
+will set the other parameters of `BsdfSampleData`.
+
+There are two things you should check after calling this function:
+* Is `data.event_type` equal to `BSDF_EVENT_ABSORB`? If so, the sampler sampled
+  an output direction that would be absorbed by the material (e.g. it chose a
+  reflective lobe but sampled a vector below the surface).
+  The light path ends here.
+* Is `data.pdf` equal to `DIRAC`? If so, this sampled a perfectly specular lobe.
+  If you're using Multiple Importance Sampling weights, you should compute them
+  as if `data.pdf` was infinity.
+  
+-------------------------------------------------------------------------------------------------*/
+void bsdfSample(NVSHADERS_INOUT_TYPE(BsdfSampleData) data, PbrMaterial mat)
+{
+  // Minimal Retroreflection Model sampling: randomly choose forward vs. retroreflective path,
+  // and modify the view direction for the rest of the sampling accordingly.
+  float       pathProb = 1.0f;
+  const float blend    = mat.retroreflection;
+  const bool  hasRetro = blend > 0.0f;
+  if(hasRetro)
+  {
+    pathProb = bsdfSampleRetroreflectionPath(data, mat, blend);
+  }
+
+  // Sample forward or retro BSDF as chosen above, directly into the output; no dForward copy.
+  bsdfSampleCore(data, mat);
+
+  // If we have retroreflection and we didn't get absorption, account for the path selection probability.
+  if(hasRetro && pathProb > 0.0f && data.event_type != BSDF_EVENT_ABSORB)
+  {
+    data.bsdf_over_pdf /= pathProb;
+    if(data.pdf != DIRAC)
+      data.pdf *= pathProb;
   }
 }
 

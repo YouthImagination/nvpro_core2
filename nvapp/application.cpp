@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2014-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,13 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * SPDX-FileCopyrightText: Copyright (c) 2014-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2026, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <array>
 #include <filesystem>
-
 #include <volk/volk.h>
 
 #include <GLFW/glfw3.h>
@@ -44,9 +43,6 @@
 #include <nvgui/style.hpp>
 
 #include "application.hpp"
-
-// Default values
-constexpr int32_t k_imageQuality = 90;
 
 // GLFW Callback for file drop
 static void dropCb(GLFWwindow* window, int count, const char** paths)
@@ -134,7 +130,7 @@ void reportSwapchainDiagnostics(VkInstance instance, nvvk::Swapchain::InitInfo& 
   // against GLFW and have nvvk::Context call glfwGetPhysicalDevicePresentationSupport.
 }
 
-void nvapp::Application::init(ApplicationCreateInfo& info)
+VkResult nvapp::Application::init(ApplicationCreateInfo& info)
 {
   m_instance           = info.instance;
   m_device             = info.device;
@@ -147,6 +143,7 @@ void nvapp::Application::init(ApplicationCreateInfo& info)
   m_headlessFrameCount = info.headlessFrameCount;
   m_viewportSize       = {};  // Will be set by the first viewport size
   m_maxTexturePool     = info.texturePoolSize;
+  m_useFrameBoundary   = info.useFrameBoundary;
 
   if(info.hasUndockableViewport == true)
   {
@@ -165,26 +162,29 @@ void nvapp::Application::init(ApplicationCreateInfo& info)
   // Initialize GLFW and create the window only if not headless
   if(!m_headless)
   {
-    initGlfw(info);
+    NVVK_FAIL_RETURN(initGlfw(info));
   }
 
   // Used for creating single-time command buffers
-  createTransientCommandPool();
+  NVVK_FAIL_RETURN(createTransientCommandPool());
 
   // Create a descriptor pool for creating descriptor set in the application
-  createDescriptorPool();
+  NVVK_FAIL_RETURN(createDescriptorPool());
 
   // Create the swapchain
   if(!m_headless)
   {
     nvvk::Swapchain::InitInfo swapChainInit{
-        .physicalDevice        = m_physicalDevice,
-        .device                = m_device,
-        .queue                 = m_queues[0],
-        .surface               = m_surface,
-        .cmdPool               = m_transientCmdPool,
-        .preferredVsyncOffMode = info.preferredVsyncOffMode,
-        .preferredVsyncOnMode  = info.preferredVsyncOnMode,
+        .physicalDevice          = m_physicalDevice,
+        .device                  = m_device,
+        .queue                   = m_queues[0],
+        .surface                 = m_surface,
+        .cmdPool                 = m_transientCmdPool,
+        .preferredVsyncOffMode   = info.preferredVsyncOffMode,
+        .preferredVsyncOnMode    = info.preferredVsyncOnMode,
+        .preferredFormat         = info.preferredSurfaceFormat,
+        .preferredImageCount     = info.preferredImageCount,
+        .preferredFramesInFlight = info.preferredFramesInFlight,
     };
 
     // We do some custom error-handling here to provide additional information
@@ -193,20 +193,19 @@ void nvapp::Application::init(ApplicationCreateInfo& info)
     if(VK_SUCCESS != result)
     {
       reportSwapchainDiagnostics(m_instance, swapChainInit);
-      // So that this is treated the same way as other NVVK_CHECK errors:
-      nvvk::CheckError::getInstance().check(result, "m_swapchain.init(swapChainInit)", __FILE__, __LINE__);
+      return result;
     }
     // Update the window size to the actual size of the surface
-    NVVK_CHECK(m_swapchain.initResources(m_windowSize, m_vsyncWanted));
+    NVVK_FAIL_RETURN(m_swapchain.initResources(m_windowSize, m_vsyncWanted));
 
     // Create what is needed to submit the scene for each frame in-flight
-    createFrameSubmission(m_swapchain.getMaxFramesInFlight());
+    NVVK_FAIL_RETURN(createFrameSubmission(m_swapchain.getFramesInFlight()));
   }
   else
   {
     // In headless mode, there's only 2 pipeline stages (CPU and GPU, no display),
     // so we double instead of triple-buffer.
-    createFrameSubmission(2);
+    NVVK_FAIL_RETURN(createFrameSubmission(2));
   }
 
   // Set up the resource free queue
@@ -214,9 +213,11 @@ void nvapp::Application::init(ApplicationCreateInfo& info)
 
   // Initialize Dear ImGui
   setupImGuiVulkanBackend(info.imguiConfigFlags);
+
+  return VK_SUCCESS;
 }
 
-void nvapp::Application::initGlfw(ApplicationCreateInfo& info)
+VkResult nvapp::Application::initGlfw(ApplicationCreateInfo& info)
 {
   glfwInit();
 
@@ -224,16 +225,22 @@ void nvapp::Application::initGlfw(ApplicationCreateInfo& info)
   glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
   glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);  // Aware of DPI scaling
   m_windowHandle = glfwCreateWindow(m_windowSize.width, m_windowSize.height, info.name.c_str(), nullptr, nullptr);
+  if(!m_windowHandle)
+  {
+    LOGE("glfwCreateWindow failed (no display? set DISPLAY env for X11)\n");
+    return VK_ERROR_UNKNOWN;
+  }
   glfwSetWindowSize(m_windowHandle, m_windowSize.width, m_windowSize.height);  // Sets the size of the window using the DPI scaling
   glfwSetWindowPos(m_windowHandle, m_winPos.x, m_winPos.y);
 
   // Create the window surface
-  NVVK_CHECK(glfwCreateWindowSurface(m_instance, m_windowHandle, nullptr, reinterpret_cast<VkSurfaceKHR*>(&m_surface)));
+  NVVK_FAIL_RETURN(glfwCreateWindowSurface(m_instance, m_windowHandle, nullptr, reinterpret_cast<VkSurfaceKHR*>(&m_surface)));
   NVVK_DBG_NAME(m_surface);
 
   // Set the Drop callback
   glfwSetWindowUserPointer(m_windowHandle, this);
   glfwSetDropCallback(m_windowHandle, &dropCb);
+  return VK_SUCCESS;
 }
 
 //-----------------------------------------------------------------------
@@ -242,7 +249,7 @@ void nvapp::Application::initGlfw(ApplicationCreateInfo& info)
 void nvapp::Application::deinit()
 {
   // Query the size/pos of the window, such that it get persisted
-  if(!m_headless)
+  if(!m_headless && m_windowHandle != nullptr)
   {
     glm::ivec2 winSize{};
     glfwGetWindowSize(m_windowHandle, &winSize.x, &winSize.y);
@@ -318,6 +325,12 @@ void nvapp::Application::setVsync(bool v)
   m_swapchain.requestRebuild();
 }
 
+void nvapp::Application::setPreferredSurfaceFormat(VkSurfaceFormatKHR format)
+{
+  m_swapchain.setPreferredSurfaceFormat(format);
+  m_swapchain.requestRebuild();
+}
+
 VkCommandBuffer nvapp::Application::createTempCmdBuffer() const
 {
   VkCommandBuffer cmd{};
@@ -346,7 +359,7 @@ void nvapp::Application::close()
   }
   else
   {
-    glfwSetWindowShouldClose(m_windowHandle, true);
+    glfwSetWindowShouldClose(m_windowHandle, GLFW_TRUE);
   }
 }
 
@@ -358,6 +371,13 @@ void nvapp::Application::close()
 void nvapp::Application::run()
 {
   LOGI("Running application\n");
+
+  if(!m_headless && m_windowHandle == nullptr)
+  {
+    LOGE("Application::run - m_windowHandle is null, aborting\n");
+    return;
+  }
+
   // Re-load ImGui settings from disk, as there might be application elements with settings to restore.
   ImGui::LoadIniSettingsFromDisk(m_iniFilename.c_str());
 
@@ -379,8 +399,24 @@ void nvapp::Application::run()
     }
     glfwPollEvents();
 
-    // Skip rendering when minimized
-    if(glfwGetWindowAttrib(m_windowHandle, GLFW_ICONIFIED) == GLFW_TRUE)
+    // Check if window was resized and update m_windowSize.
+    // Skip zero-size updates: when minimized, glfwGetFramebufferSize returns (0,0).
+    // If we stored that, m_renderWhileMinimized would bypass the minimized guard and
+    // pass {0,0} to viewport/swapchain/Vulkan — invalid. Preserve last valid size.
+    {
+      int width, height;
+      glfwGetFramebufferSize(m_windowHandle, &width, &height);
+      VkExtent2D newSize = {static_cast<uint32_t>(width), static_cast<uint32_t>(height)};
+      if(newSize.width > 0 && newSize.height > 0
+         && (newSize.width != m_windowSize.width || newSize.height != m_windowSize.height))
+      {
+        m_windowSize = newSize;
+        m_swapchain.requestRebuild();  // Request swapchain rebuild for new size
+      }
+    }
+
+    // Skip rendering when minimized (unless we need to keep rendering for external presenters)
+    if(glfwGetWindowAttrib(m_windowHandle, GLFW_ICONIFIED) == GLFW_TRUE && !m_renderWhileMinimized)
     {
       ImGui_ImplGlfw_Sleep(10);
       continue;
@@ -423,7 +459,7 @@ void nvapp::Application::run()
     // Handle Screenshot Requests
     if(m_screenShotRequested && (m_frameRingCurrent == m_screenShotFrame))
     {
-      saveScreenShot(m_screenShotFilename, k_imageQuality);
+      saveScreenShot(m_screenShotFilename, m_screenShotQuality);
       m_screenShotRequested = false;
     }
 
@@ -434,20 +470,20 @@ void nvapp::Application::run()
       freeResourcesQueue();
 
       // Prepare Frame Synchronization
-      prepareFrameToSignal(m_swapchain.getMaxFramesInFlight());
+      prepareFrameToSignal(m_swapchain.getFramesInFlight());
 
       // Record Commands
       VkCommandBuffer cmd = beginCommandRecording();
       drawFrame(cmd);            // Call onUIRender() and onRender() for each element
       renderToSwapchain(cmd);    // Render ImGui to swapchain
       addSwapchainSemaphores();  // Setup synchronization
-      endFrame(cmd, m_swapchain.getMaxFramesInFlight());
+      endFrame(cmd, m_swapchain.getFramesInFlight());
 
       // Present Frame
       presentFrame();  // This can also trigger swapchain rebuild
 
       // Advance Frame
-      advanceFrame(m_swapchain.getMaxFramesInFlight());
+      advanceFrame(m_swapchain.getFramesInFlight());
     }
 
     // End ImGui frame
@@ -555,7 +591,6 @@ void nvapp::Application::drawFrame(VkCommandBuffer cmd)
 
 void nvapp::Application::renderToSwapchain(VkCommandBuffer cmd)
 {
-
   // Start rendering to the swapchain
   beginDynamicRenderingToSwapchain(cmd);
   {
@@ -564,6 +599,12 @@ void nvapp::Application::renderToSwapchain(VkCommandBuffer cmd)
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
   }
   endDynamicRenderingToSwapchain(cmd);
+
+  if(m_frameGenerationCallback)
+  {
+    m_frameGenerationCallback(cmd, m_swapchain.getImage(), m_swapchain.getImageView(), m_swapchain.getImageFormat(),
+                              m_windowSize, m_frameData[m_frameRingCurrent].frameNumber);
+  }
 }
 
 //-----------------------------------------------------------------------
@@ -610,23 +651,23 @@ VkCommandBuffer nvapp::Application::beginCommandRecording()
 //
 void nvapp::Application::addSwapchainSemaphores()
 {
-  // Prepare to submit the current frame for rendering
-  // First add the swapchain semaphore to wait for the image to be available.
+  // Prepare to submit the current frame for rendering.
+  // Wait on the acquire semaphore, signal the present semaphore.
   m_waitSemaphores.push_back({
       .sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-      .semaphore = m_swapchain.getImageAvailableSemaphore(),
+      .semaphore = m_swapchain.getAcquireSemaphore(),
       .stageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
   });
   m_signalSemaphores.push_back({
       .sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-      .semaphore = m_swapchain.getRenderFinishedSemaphore(),
+      .semaphore = m_swapchain.getPresentSemaphore(),
       .stageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,  // Ensure everything is done before presenting
   });
 }
 
 //-----------------------------------------------------------------------
 // End the frame by submitting the command buffer to the GPU
-// Adds binary semaphores to wait for the image to be available and signal when rendering is done.
+// Adds the acquire/present binary semaphores for swapchain synchronization.
 // Adds the timeline semaphore to signal when the frame is completed.
 // Moves to the next frame.
 //
@@ -634,7 +675,6 @@ void nvapp::Application::endFrame(VkCommandBuffer cmd, uint32_t frameInFlights)
 {
   // Ends recording of commands for the frame
   NVVK_CHECK(vkEndCommandBuffer(cmd));
-
 
   // Get the frame data for the current frame in the ring buffer
   FrameData& frame = m_frameData[m_frameRingCurrent];
@@ -653,7 +693,7 @@ void nvapp::Application::endFrame(VkCommandBuffer cmd, uint32_t frameInFlights)
   m_commandBuffers.push_back({.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd});
 
   // Populate the submit info to synchronize rendering and send the command buffer
-  const VkSubmitInfo2 submitInfo{
+  VkSubmitInfo2 submitInfo{
       .sType                    = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
       .waitSemaphoreInfoCount   = uint32_t(m_waitSemaphores.size()),    //
       .pWaitSemaphoreInfos      = m_waitSemaphores.data(),              // Wait for the image to be available
@@ -663,8 +703,27 @@ void nvapp::Application::endFrame(VkCommandBuffer cmd, uint32_t frameInFlights)
       .pSignalSemaphoreInfos    = m_signalSemaphores.data(),            // Signal when rendering is finished
   };
 
+  VkFrameBoundaryEXT frameBoundaryExt{
+      .sType = VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT,
+      .flags = VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT,
+  };
+  if(m_headless && m_useFrameBoundary)
+  {
+    submitInfo.pNext = &frameBoundaryExt;
+  }
+
+  if(m_queueSubmitStartCallback)
+  {
+    m_queueSubmitStartCallback(frame.frameNumber);
+  }
+
   // Submit the command buffer to the GPU and signal when it's done
   NVVK_CHECK(vkQueueSubmit2(m_queues[0].queue, 1, &submitInfo, nullptr));
+
+  if(m_queueSubmitEndCallback)
+  {
+    m_queueSubmitEndCallback(frame.frameNumber);
+  }
 }
 
 //-----------------------------------------------------------------------
@@ -673,8 +732,19 @@ void nvapp::Application::endFrame(VkCommandBuffer cmd, uint32_t frameInFlights)
 //
 void nvapp::Application::presentFrame()
 {
+  const FrameData& frame = m_frameData[m_frameRingCurrent];
+  if(m_presentStartCallback)
+  {
+    m_presentStartCallback(frame.frameNumber);
+  }
+
   // Present the image
   m_swapchain.presentFrame(m_queues[0].queue);
+
+  if(m_presentEndCallback)
+  {
+    m_presentEndCallback(frame.frameNumber);
+  }
 }
 
 //-----------------------------------------------------------------------
@@ -703,7 +773,7 @@ void nvapp::Application::waitForFrameCompletion() const
 //-----------------------------------------------------------------------
 // We are using dynamic rendering, which is a more flexible way to render to the swapchain image.
 //
-void nvapp::Application::beginDynamicRenderingToSwapchain(VkCommandBuffer cmd) const
+void nvapp::Application::beginDynamicRenderingToSwapchain(VkCommandBuffer cmd)
 {
   // Image to render to
   const VkRenderingAttachmentInfo colorAttachment{
@@ -724,8 +794,8 @@ void nvapp::Application::beginDynamicRenderingToSwapchain(VkCommandBuffer cmd) c
       .pColorAttachments    = &colorAttachment,
   };
 
-  // Transition the swapchain image to the color attachment layout, needed when using dynamic rendering
-  nvvk::cmdImageMemoryBarrier(cmd, {m_swapchain.getImage(), VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+  // Transition the acquired swapchain image to the attachment layout for dynamic rendering
+  m_swapchain.cmdTransitionImageForOverwrite(cmd, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
 
   vkCmdBeginRendering(cmd, &renderingInfo);
 }
@@ -739,7 +809,7 @@ void nvapp::Application::endDynamicRenderingToSwapchain(VkCommandBuffer cmd)
   vkCmdEndRendering(cmd);
 
   // Transition the swapchain image back to the present layout
-  nvvk::cmdImageMemoryBarrier(cmd, {m_swapchain.getImage(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR});
+  m_swapchain.cmdTransitionImageForPresent(cmd);
 }
 
 //-----------------------------------------------------------------------
@@ -815,15 +885,16 @@ void nvapp::Application::headlessRun()
 // The command pool is used to allocate command buffers.
 // In the case of this sample, we only need one command buffer, for temporary execution.
 //
-void nvapp::Application::createTransientCommandPool()
+VkResult nvapp::Application::createTransientCommandPool()
 {
   const VkCommandPoolCreateInfo commandPoolCreateInfo{
       .sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
       .flags            = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,  // Hint that commands will be short-lived
       .queueFamilyIndex = m_queues[0].familyIndex,
   };
-  NVVK_CHECK(vkCreateCommandPool(m_device, &commandPoolCreateInfo, nullptr, &m_transientCmdPool));
+  NVVK_FAIL_RETURN(vkCreateCommandPool(m_device, &commandPoolCreateInfo, nullptr, &m_transientCmdPool));
   NVVK_DBG_NAME(m_transientCmdPool);
+  return VK_SUCCESS;
 }
 
 //-----------------------------------------------------------------------
@@ -831,9 +902,8 @@ void nvapp::Application::createTransientCommandPool()
 // these pools persist between frames and don't use VK_COMMAND_POOL_CREATE_TRANSIENT_BIT.
 // Each frame gets its own command buffer which records all rendering commands for that frame.
 //
-void nvapp::Application::createFrameSubmission(uint32_t numFrames)
+VkResult nvapp::Application::createFrameSubmission(uint32_t numFrames)
 {
-  assert(numFrames >= 2);  // Must have at least 2 frames in flight
   VkDevice device = m_device;
 
   m_frameData.resize(numFrames);
@@ -851,7 +921,7 @@ void nvapp::Application::createFrameSubmission(uint32_t numFrames)
   // Create timeline semaphore for GPU-CPU synchronization
   // This ensures resources aren't overwritten while still in use by the GPU
   const VkSemaphoreCreateInfo semaphoreCreateInfo{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &timelineCreateInfo};
-  NVVK_CHECK(vkCreateSemaphore(device, &semaphoreCreateInfo, nullptr, &m_frameTimelineSemaphore));
+  NVVK_FAIL_RETURN(vkCreateSemaphore(device, &semaphoreCreateInfo, nullptr, &m_frameTimelineSemaphore));
   NVVK_DBG_NAME(m_frameTimelineSemaphore);
 
   //Create command pools and buffers for each frame
@@ -866,7 +936,7 @@ void nvapp::Application::createFrameSubmission(uint32_t numFrames)
     m_frameData[i].frameNumber = i;  // Track frame index for synchronization
 
     // Separate pools allow independent reset/recording of commands while other frames are still in-flight
-    NVVK_CHECK(vkCreateCommandPool(device, &cmdPoolCreateInfo, nullptr, &m_frameData[i].cmdPool));
+    NVVK_FAIL_RETURN(vkCreateCommandPool(device, &cmdPoolCreateInfo, nullptr, &m_frameData[i].cmdPool));
     NVVK_DBG_NAME(m_frameData[i].cmdPool);
 
     const VkCommandBufferAllocateInfo commandBufferAllocateInfo = {
@@ -875,33 +945,36 @@ void nvapp::Application::createFrameSubmission(uint32_t numFrames)
         .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
         .commandBufferCount = 1,
     };
-    NVVK_CHECK(vkAllocateCommandBuffers(device, &commandBufferAllocateInfo, &m_frameData[i].cmdBuffer));
+    NVVK_FAIL_RETURN(vkAllocateCommandBuffers(device, &commandBufferAllocateInfo, &m_frameData[i].cmdBuffer));
     NVVK_DBG_NAME(m_frameData[i].cmdBuffer);
   }
+
+  return VK_SUCCESS;
 }
 
 //-----------------------------------------------------------------------
-// The Descriptor Pool is used to allocate descriptor sets.
-// Currently, ImGui only requires combined image samplers.
-// We allocate up to m_maxTexturePool of them so that we can display additional
-// images using ImGui_ImplVulkan_AddTexture().
+// The Descriptor Pool is used to allocate descriptor sets for ImGui textures
+// and for any user code that wants to display images via ImGui_ImplVulkan_AddTexture().
 //
-void nvapp::Application::createDescriptorPool()
+VkResult nvapp::Application::createDescriptorPool()
 {
-  const std::array<VkDescriptorPoolSize, 1> poolSizes{
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_maxTexturePool},
-  };
+  const std::array<VkDescriptorPoolSize, 2> poolSizes{{
+      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, m_maxTexturePool},
+      {VK_DESCRIPTOR_TYPE_SAMPLER, IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE},
+  }};
 
   const VkDescriptorPoolCreateInfo poolInfo = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT |  //  allows descriptor sets to be updated after they have been bound to a command buffer
                VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,  // individual descriptor sets can be freed from the descriptor pool
-      .maxSets       = m_maxTexturePool,  // Allowing to create many sets (ImGui uses this for textures)
+      .maxSets = m_maxTexturePool + IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE,  // ImGui sampler sets + per-texture sets
       .poolSizeCount = uint32_t(poolSizes.size()),
       .pPoolSizes    = poolSizes.data(),
   };
-  NVVK_CHECK(vkCreateDescriptorPool(m_device, &poolInfo, nullptr, &m_descriptorPool));
+  NVVK_FAIL_RETURN(vkCreateDescriptorPool(m_device, &poolInfo, nullptr, &m_descriptorPool));
   NVVK_DBG_NAME(m_descriptorPool);
+
+  return VK_SUCCESS;
 }
 
 //-----------------------------------------------------------------------
@@ -912,7 +985,6 @@ void nvapp::Application::createDescriptorPool()
 //
 void nvapp::Application::initializeImGuiContextAndSettings()
 {
-
   nvgui::setStyle(false);
 
   m_settingsHandler.setHandlerName("Application");
@@ -955,85 +1027,91 @@ void nvapp::Application::setupImGuiVulkanBackend(ImGuiConfigFlags configFlags)
     imageFormats = m_swapchain.getImageFormat();
   }
 
+  // Use the device's actual API version for ImGui — no clamping
+  VkPhysicalDeviceProperties deviceProps;
+  vkGetPhysicalDeviceProperties(m_physicalDevice, &deviceProps);
+
   // ImGui Initialization for Vulkan
   ImGui_ImplVulkan_InitInfo initInfo = {
-      .ApiVersion                  = VK_API_VERSION_1_4,
-      .Instance                    = m_instance,
-      .PhysicalDevice              = m_physicalDevice,
-      .Device                      = m_device,
-      .QueueFamily                 = m_queues[0].familyIndex,
-      .Queue                       = m_queues[0].queue,
-      .DescriptorPool              = m_descriptorPool,
-      .MinImageCount               = 2U,
-      .ImageCount                  = std::max(m_swapchain.getMaxFramesInFlight(), 2U),
-      .UseDynamicRendering         = true,
-      .PipelineRenderingCreateInfo =  // Dynamic rendering
-      {
-          .sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-          .colorAttachmentCount    = 1,
-          .pColorAttachmentFormats = &imageFormats,
-      },
+      .ApiVersion     = deviceProps.apiVersion,
+      .Instance       = m_instance,
+      .PhysicalDevice = m_physicalDevice,
+      .Device         = m_device,
+      .QueueFamily    = m_queues[0].familyIndex,
+      .Queue          = m_queues[0].queue,
+      .DescriptorPool = m_descriptorPool,
+      .MinImageCount  = 2U,
+      .ImageCount     = m_headless ? 2U : m_swapchain.getImageCount(),
+      // Customize swapchain format for main window
+      .PipelineInfoMain =
+          {
+              .PipelineRenderingCreateInfo =
+                  {
+                      .sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                      .colorAttachmentCount    = 1,
+                      .pColorAttachmentFormats = &imageFormats,
+                  },
+          },
+      .UseDynamicRendering = true,  // Dynamic rendering
   };
   ImGui_ImplVulkan_Init(&initInfo);
 }
 
 
-void nvapp::Application::saveImageToFile(VkImage srcImage, VkExtent2D imageSize, const std::filesystem::path& filename, int quality)
+void nvapp::Application::saveImageToFile(VkImage srcImage, VkExtent2D srcSize, const std::filesystem::path& filename, int quality, VkImageLayout srcLayout)
 {
   VkDevice         device         = m_device;
   VkPhysicalDevice physicalDevice = m_physicalDevice;
   VkImage          dstImage       = {};
   VkDeviceMemory   dstImageMemory = {};
-  VkCommandBuffer  cmd            = createTempCmdBuffer();
+
+  vkDeviceWaitIdle(m_device);
+
+  VkCommandBuffer cmd = createTempCmdBuffer();
 
   VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
   if(filename.extension() == ".hdr")
   {
     format = VK_FORMAT_R32G32B32A32_SFLOAT;
   }
-  nvvk::imageToLinear(cmd, device, physicalDevice, srcImage, imageSize, dstImage, dstImageMemory, format);
+  VkResult result = nvvk::imageToLinear(cmd, device, physicalDevice, srcImage, srcSize, dstImage, dstImageMemory, format, srcLayout);
   submitAndWaitTempCmdBuffer(cmd);
 
-  nvvk::saveImageToFile(device, dstImage, dstImageMemory, imageSize, filename, quality);
+  if(result == VK_SUCCESS)
+  {
+    result = nvvk::saveImageToFile(device, dstImage, dstImageMemory, srcSize, filename, quality);
+  }
 
   // Clean up resources
-  vkUnmapMemory(device, dstImageMemory);
-  vkFreeMemory(device, dstImageMemory, nullptr);
-  vkDestroyImage(device, dstImage, nullptr);
+  if(dstImage)
+  {
+    vkDestroyImage(m_device, dstImage, nullptr);
+  }
+  if(dstImageMemory)
+  {
+    vkFreeMemory(m_device, dstImageMemory, nullptr);
+  }
 }
 
 
 // Record that a screenshot is requested, and will be saved after a full
 // frame cycle loop (so that ImGui has time to clear the menu).
-void nvapp::Application::screenShot(const std::filesystem::path& filename, int quality)
+void nvapp::Application::requestScreenShot(const std::filesystem::path& filename, int quality)
 {
   m_screenShotRequested = true;
   m_screenShotFilename  = filename;
   // Making sure the screenshot is taken after the swapchain loop (remove the menu after click)
-  m_screenShotFrame = (m_frameRingCurrent - 1 + m_swapchain.getMaxFramesInFlight()) % m_swapchain.getMaxFramesInFlight();
+  m_screenShotFrame   = (m_frameRingCurrent - 1 + m_swapchain.getFramesInFlight()) % m_swapchain.getFramesInFlight();
+  m_screenShotQuality = quality;
 }
 
 // Save the current swapchain image to a file
 void nvapp::Application::saveScreenShot(const std::filesystem::path& filename, int quality)
 {
-  VkExtent2D     size     = m_windowSize;
-  VkImage        srcImage = m_swapchain.getImage();
-  VkImage        dstImage;
-  VkDeviceMemory dstImageMemory;
+  VkExtent2D size     = m_windowSize;
+  VkImage    srcImage = m_swapchain.getImage();
 
-  vkDeviceWaitIdle(m_device);
-  VkCommandBuffer cmd = createTempCmdBuffer();
-  nvvk::cmdImageMemoryBarrier(cmd, {srcImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_GENERAL});
-  nvvk::imageToLinear(cmd, m_device, m_physicalDevice, srcImage, size, dstImage, dstImageMemory, VK_FORMAT_R8G8B8A8_UNORM);
-  nvvk::cmdImageMemoryBarrier(cmd, {srcImage, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR});
-  submitAndWaitTempCmdBuffer(cmd);
-
-  nvvk::saveImageToFile(m_device, dstImage, dstImageMemory, size, filename, quality);
-
-  // Clean up resources
-  vkUnmapMemory(m_device, dstImageMemory);
-  vkFreeMemory(m_device, dstImageMemory, nullptr);
-  vkDestroyImage(m_device, dstImage, nullptr);
+  saveImageToFile(srcImage, size, filename, quality, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 }
 
 
@@ -1112,6 +1190,24 @@ void nvapp::Application::prependCommandBuffer(const VkCommandBufferSubmitInfo& c
 // Helpers
 
 
+void nvapp::Application::centerOnPrimaryMonitor(const glm::ivec2& winSize, glm::ivec2& winPos)
+{
+  GLFWmonitor* primary = glfwGetPrimaryMonitor();
+  if(primary)
+  {
+    int monX, monY;
+    glfwGetMonitorPos(primary, &monX, &monY);
+    const GLFWvidmode* mode = glfwGetVideoMode(primary);
+    winPos.x                = monX + (mode->width - winSize.x) / 2;
+    winPos.y                = monY + (mode->height - winSize.y) / 2;
+  }
+  else
+  {
+    winPos.x = 0;
+    winPos.y = 0;
+  }
+}
+
 void nvapp::Application::testAndSetWindowSizeAndPos(const glm::uvec2& winSize)
 {
   bool centerWindow = false;
@@ -1132,32 +1228,29 @@ void nvapp::Application::testAndSetWindowSizeAndPos(const glm::uvec2& winSize)
     }
     else
     {
-      // Get 80% of primary monitor
-      const GLFWvidmode* mode = glfwGetVideoMode(glfwGetPrimaryMonitor());
-      m_winSize.x             = static_cast<int>(mode->width * 0.8f);
-      m_winSize.y             = static_cast<int>(mode->height * 0.8f);
+      // Get 80% of primary monitor (may be NULL when no display / SSH / headless-like)
+      GLFWmonitor* primary = glfwGetPrimaryMonitor();
+      if(primary)
+      {
+        const GLFWvidmode* mode = glfwGetVideoMode(primary);
+        m_winSize.x             = static_cast<int>(mode->width * 0.8f);
+        m_winSize.y             = static_cast<int>(mode->height * 0.8f);
+      }
+      else
+      {
+        m_winSize = {800, 600};
+      }
     }
-    // Center the window
     if(!m_headless)
     {
-      int monX, monY;
-      glfwGetMonitorPos(glfwGetPrimaryMonitor(), &monX, &monY);
-      const GLFWvidmode* mode = glfwGetVideoMode(glfwGetPrimaryMonitor());
-      m_winPos.x              = monX + (mode->width - m_winSize.x) / 2;
-      m_winPos.y              = monY + (mode->height - m_winSize.y) / 2;
+      centerOnPrimaryMonitor(m_winSize, m_winPos);
     }
   }
   else if(!m_headless)
   {
-    // If m_winPos was retrieved, check if it is valid
     if(!isWindowPosValid(m_winPos) || centerWindow)
     {
-      // Center the window
-      int monX, monY;
-      glfwGetMonitorPos(glfwGetPrimaryMonitor(), &monX, &monY);
-      const GLFWvidmode* mode = glfwGetVideoMode(glfwGetPrimaryMonitor());
-      m_winPos.x              = monX + (mode->width - m_winSize.x) / 2;
-      m_winPos.y              = monY + (mode->height - m_winSize.y) / 2;
+      centerOnPrimaryMonitor(m_winSize, m_winPos);
     }
   }
 

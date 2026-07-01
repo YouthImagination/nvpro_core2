@@ -24,8 +24,26 @@ if(NOT TARGET glfw)
   set(GLFW_BUILD_DOCS OFF)
   set(GLFW_BUILD_EXAMPLES OFF)
   set(GLFW_BUILD_TESTS OFF)
-  set(GLFW_BUILD_WAYLAND OFF)
   set(GLFW_INSTALL OFF)
+  # Pre-check the same pkg-config modules GLFW requires for Wayland support,
+  # but non-fatally, so that X11-only systems fall back gracefully instead of
+  # hitting GLFW's own REQUIRED check.
+  if(UNIX AND NOT APPLE AND NOT DEFINED GLFW_BUILD_WAYLAND)
+    include(FindPkgConfig)
+    if(PKG_CONFIG_FOUND)
+      pkg_check_modules(WaylandForGLFW
+          wayland-client>=0.2.7
+          wayland-cursor>=0.2.7
+          wayland-egl>=0.2.7
+          xkbcommon>=0.5.0)
+    endif()
+    if(WaylandForGLFW_FOUND)
+      set(GLFW_BUILD_WAYLAND ON)
+    else()
+      message(STATUS "Wayland pkg-config modules not found; building GLFW without Wayland support")
+      set(GLFW_BUILD_WAYLAND OFF)
+    endif()
+  endif()
   add_subdirectory(glfw)
   set_target_properties(glfw update_mappings PROPERTIES FOLDER "ThirdParty/GLFW")
 endif()
@@ -51,6 +69,9 @@ if(NOT TARGET volk)
     target_compile_definitions(
       volk PUBLIC VK_USE_PLATFORM_XCB_KHR VK_USE_PLATFORM_XLIB_KHR
     )
+    if(GLFW_BUILD_WAYLAND)
+      target_compile_definitions(volk PUBLIC VK_USE_PLATFORM_WAYLAND_KHR)
+    endif()
   endif()
   # Define VK_NO_PROTOTYPES to avoid including Vulkan prototypes
   # This is necessary because we are using volk to load Vulkan functions
@@ -92,7 +113,7 @@ if(NOT TARGET imgui)
   # Link against GLFW and Volk
   target_link_libraries(imgui PUBLIC glfw volk)
   # Mandatory for Imgui to work with Volk
-  target_compile_definitions(imgui PRIVATE IMGUI_IMPL_VULKAN_USE_VOLK)
+  target_compile_definitions(imgui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
 
   set_property(TARGET imgui PROPERTY FOLDER "ThirdParty")
 endif()
@@ -224,11 +245,11 @@ endif()
 
 # zstd
 if(NOT TARGET zstd)
-  set(ZSTD_BUILD_PROGRAMS OFF)
-  set(ZSTD_BUILD_SHARED OFF)
-  set(ZSTD_BUILD_STATIC ON)
-  set(ZSTD_BUILD_TESTS OFF)
-  set(ZSTD_USE_STATIC_RUNTIME ON)
+  option(ZSTD_BUILD_PROGRAMS "Build command-line programs" OFF)
+  option(ZSTD_BUILD_SHARED "BUIlD SHARED LIBRARIES" OFF)
+  option(ZSTD_BUILD_STATIC "BUILD STATIC LIBRARIES" ON)
+  option(ZSTD_BUILD_TESTS "Build test suite" OFF)
+  option(ZSTD_USE_STATIC_RUNTIME "Link to static runtime libraries" ON)
   set(_ZSTD_DIR ${CMAKE_CURRENT_LIST_DIR}/zstd)
   # The EXCLUDE_FROM_ALL here removes Zstd from the INSTALL target
   add_subdirectory(${_ZSTD_DIR}/build/cmake ${CMAKE_BINARY_DIR}/zstd EXCLUDE_FROM_ALL)
